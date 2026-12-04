@@ -1,7 +1,5 @@
 
 
-https://github.com/user-attachments/assets/7da4894a-bdae-4d77-9cd7-5c61c5c54e0a
-
 # GPU Physics Engine
 
 A real-time 2D physics engine written in C++ and CUDA. The design goal is for simulation to run primarily on the GPU, with the CPU serving as a coordinator. All testing has been carried out on a GTX 1060 3GB NVIDIA card.

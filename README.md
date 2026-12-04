@@ -22,7 +22,7 @@ https://github.com/user-attachments/assets/63d18bc0-eb0e-460e-8503-0c53faae4b87
 Note the incongruity between the volume of fluid emitted and the final of the resulting pool. This relaxation into over-density worsens with hydrostatic depth and is only remediated by reducing $dt$, meaning the quality of the simulation depends on a variable substep count that scales prohibitively for the purposes of real-time simulation.
 
 ### PBF
-A single hosepipe emitter populating the scene with ~100,000 particles. Simulated at 31.5Hz with 20 substeps per tick and 2 density constraint iterations per substep (~24ms against a 32ms budget).
+A single hosepipe emitter populating the scene with ~100,000 particles. Simulated at 31.25Hz with 20 substeps per tick and 2 density constraint iterations per substep (~24ms against a 32ms budget).
 
 
 https://github.com/user-attachments/assets/bf42f663-f127-43d9-a91a-04cc3971442e
@@ -37,7 +37,7 @@ Two intersecting hosepipe emitter streams populating the scene with ~300,000 par
 https://github.com/user-attachments/assets/17b3be29-1a4e-4da3-b66e-90301ef6ce6a
 
 
-This video demonstrates the relative superiority of this solver over the previous two, where it suffers none of the volumetric relaxation of ordinary MPM and avoids the springiness of PBF while simulating three times the number of particles in less time per tick. The behaviour is robust, resisting any visible compression in hydrostatic columns up to ~4000 grid cells deep and maintaining physcial stability well beyond. For these reasons, I have retired the previous two solvers and shall continue development solely with this one.
+This video demonstrates the relative superiority of this solver over the previous two, where it suffers none of the volumetric relaxation of ordinary MPM and avoids the springiness of PBF while taking significantly less time per tick despite simulating triple the particles. The behaviour is robust, resisting visible compression in hydrostatic columns up to ~4000 grid cells deep and maintaining physical stability well beyond that. For these reasons, I have retired the previous two solvers and shall continue development solely with this one.
 
 ## Layout
 
@@ -75,5 +75,3 @@ Configured with Ninja Multi-Config:
 cmake -B build -G "Ninja Multi-Config"
 cmake --build build --config Release --target PBF-master MPM-master impMPM-master
 ```
-
-**Demo video/GIF coming soon**

@@ -10,7 +10,6 @@ Three fluid solvers are implemented:
 ## Layout
 
 ```
-├───.vscode
 ├───libs
 │   ├───common <-- Shared types, constants, macros, threading utilities
 │   │   └───include

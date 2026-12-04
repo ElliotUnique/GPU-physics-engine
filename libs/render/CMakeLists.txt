@@ -7,11 +7,10 @@ set_target_properties(render PROPERTIES
     CUDA_SEPARABLE_COMPILATION OFF)
 
 target_compile_definitions(render PUBLIC
-    $<$<CONFIG:RelWithDebInfo>:ENGINE_ASSERTS=1>
     NOMINMAX
     WIN32_LEAN_AND_MEAN
     UNICODE
-    UNICODE_)
+    _UNICODE)
 
 target_sources(render PUBLIC
     FILE_SET HEADERS

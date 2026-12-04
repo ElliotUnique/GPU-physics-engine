@@ -4,6 +4,8 @@
 
 #define CUDA_ENGINE_MAX_BUFFERS 4
 
+using namespace eng;
+
 #ifdef __cplusplus
 extern "C"
 {
@@ -11,8 +13,8 @@ extern "C"
 
     typedef struct CudaEngineDeviceDesc
     {
-        void* cuda_fence_handle; /* CUDA signals this   */
-        void* d3d_fence_handle;  /* CUDA waits on this  */
+        void* cuda_fence_handle; /* CUDA signals this */
+        void* d3d_fence_handle;  /* CUDA waits on this */
         uint8_t adapter_luid[8];
     } CudaEngineDeviceDesc;
 
@@ -27,10 +29,14 @@ extern "C"
         uint32_t height;
     } CudaEngineBufferDesc;
 
-    int32_t cuda_engine_init(const CudaEngineDeviceDesc* d);
+    int32_t cuda_engine_init(
+        const CudaStreamPriority& priority,
+        const CudaEngineDeviceDesc* d
+    );
     int32_t cuda_engine_bind_buffers(const CudaEngineBufferDesc* b); /* imports, pitch, w, h */
     void cuda_engine_unbind_buffers(void); /* cudaFree + cudaDestroyExternalMemory */
     int32_t cuda_engine_render_frame(
+        GUISettings settings,
         const View tick_output,
         uint64_t wait_value,
         uint64_t signal_value,

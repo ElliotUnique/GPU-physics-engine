@@ -37,9 +37,10 @@ int32_t wcorner_y = 22;
 
 void winEngineGUI(
     GUISettings& settings,
-    OutputBuffer& buff,
+    eng::OutputBuffer& buff,
     std::atomic<Status>& my_status,
-    Bell& bell
+    Bell& bell,
+    CudaStreamPriority& priority
 )
 try {
     std::mutex m;
@@ -60,11 +61,12 @@ try {
         return;
     }
 
-    size_t rect_width  = settings.disp_width;
-    size_t rect_height = settings.disp_height;
-
-    RECT rc =
-        {(LONG)wcorner_x, (LONG)wcorner_y, (LONG)(wcorner_x + rect_width), (LONG)(wcorner_y + rect_height)};
+    RECT rc = {
+        (LONG)wcorner_x,
+        (LONG)wcorner_y,
+        (LONG)(wcorner_x + settings.rect_width),
+        (LONG)(wcorner_y + settings.rect_height)
+    };
     UINT dpi = GetDpiForSystem();
     AdjustWindowRectExForDpi(&rc, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
 
@@ -84,7 +86,7 @@ try {
     );
     if (!hMain) { return; }
 
-    rend::Renderer rend(hMain, rect_width, rect_height);
+    rend::Renderer rend(hMain, settings, priority);
     my_status.store(Status::READY);
     my_status.notify_one();
 

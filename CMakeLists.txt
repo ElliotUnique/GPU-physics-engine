@@ -19,6 +19,8 @@ set(CMAKE_CUDA_ARCHITECTURES 61)
 set(CMAKE_DEFAULT_BUILD_TYPE RelWithDebInfo)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+add_compile_definitions($<$<CONFIG:RelWithDebInfo>:ENGINE_DEBUG=1>)
+
 add_compile_options(
     $<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus>
     $<$<COMPILE_LANGUAGE:CXX>:/W4>

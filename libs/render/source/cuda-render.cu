@@ -7,6 +7,8 @@
 #include "render/cuda-interface.h"
 #include "render/cuda-internal.cuh"
 
+using namespace eng;
+
 static struct
 {
     cudaExternalMemory_t mem[CUDA_ENGINE_MAX_BUFFERS];
@@ -15,10 +17,17 @@ static struct
     cudaExternalSemaphore_t sem_signal; // CUDA signals: "kernel N done"
     cudaExternalSemaphore_t sem_wait;   // CUDA waits:   "copy N done"
     cudaStream_t stream;
-    uint32_t buf_row_pitch, width, height;
+    uint32_t buf_row_pitch;
+    uint32_t width;  // Current source: the GUISettings struct in the master thread
+    uint32_t height; // Current source: the GUISettings struct in the master thread
     int32_t initialised;
     int32_t last_error; // Needs thread_local when multithreading
 } g{};
+
+// Video recording
+static FILE* g_rec         = nullptr;
+static uint8_t* g_rec_buf  = nullptr; // pinned
+static int32_t g_last_slot = -1;
 
 static int32_t record(cudaError_t e)
 {
@@ -26,11 +35,13 @@ static int32_t record(cudaError_t e)
     return (e == cudaSuccess) ? 0 : -1;
 }
 
-int32_t cuda_engine_init(const CudaEngineDeviceDesc* d)
+int32_t cuda_engine_init(
+    const CudaStreamPriority& priority,
+    const CudaEngineDeviceDesc* d
+)
 {
     if (!d || !d->cuda_fence_handle || !d->d3d_fence_handle) { return -4; }
     if (g.initialised) { return -5; }
-
     int32_t count = 0, chosen = -1;
     if (record(cudaGetDeviceCount(&count)) != 0) { return -1; }
 
@@ -62,7 +73,7 @@ int32_t cuda_engine_init(const CudaEngineDeviceDesc* d)
         return -1;
     }
 
-    if (record(cudaStreamCreateWithFlags(&g.stream, cudaStreamNonBlocking)) != 0) {
+    if (record(cudaStreamCreateWithPriority(&g.stream, cudaStreamNonBlocking, priority)) != 0) {
         cudaDestroyExternalSemaphore(g.sem_signal);
         cudaDestroyExternalSemaphore(g.sem_wait);
         g.sem_signal = nullptr;
@@ -153,6 +164,17 @@ void cuda_engine_shutdown(void)
     if (g.sem_wait) { cudaDestroyExternalSemaphore(g.sem_wait); }
     if (g.stream) { cudaStreamDestroy(g.stream); }
     g = {};
+
+    if constexpr (RECORDING) {
+        if (g_rec) { // flushes and finalises the file
+            _pclose(g_rec);
+            g_rec = nullptr;
+        }
+        if (g_rec_buf) {
+            cudaFreeHost(g_rec_buf);
+            g_rec_buf = nullptr;
+        }
+    }
 }
 
 int32_t cuda_engine_last_error(void) { return g.last_error; }
@@ -160,8 +182,10 @@ const char* cuda_engine_error_name(int32_t err) { return cudaGetErrorName((cudaE
 
 #pragma warning(push)
 #pragma warning(disable : 4100)
+#pragma warning(disable : 4127)
 int32_t cuda_engine_render_frame(
-    const View tick_output,
+    GUISettings settings,
+    const View tick_data,
     uint64_t wait_value,
     uint64_t signal_value,
     uint64_t frame,
@@ -174,9 +198,36 @@ int32_t cuda_engine_render_frame(
     wp.params.fence.value = wait_value;
     CUDACHECK(cudaWaitExternalSemaphoresAsync(&g.sem_wait, &wp, 1, g.stream));
 
-    launchFill(tick_output, g.pixels[buffer_index], g.buf_row_pitch, g.width, g.height, g.stream);
+    launchFill(settings, tick_data, g.pixels[buffer_index], g.buf_row_pitch, g.width, g.height, g.stream);
 
     CUDACHECK(cudaStreamSynchronize(g.stream));
+    if (RECORDING && tick_data.slot != g_last_slot) {
+        g_last_slot      = tick_data.slot;
+        const size_t row = (size_t)g.width * 4;
+        if (!g_rec) {
+            CUDACHECK(cudaMallocHost((void**)&g_rec_buf, row * g.height));
+            char cmd[512];
+            snprintf(
+                cmd,
+                sizeof(cmd),
+                "ffmpeg -y -f rawvideo -pix_fmt rgba -s %ux%u -framerate 125/4 -i - "
+                "-c:v libx264rgb -qp 0 -preset ultrafast master.mkv",
+                g.width,
+                g.height
+            );
+            g_rec = _popen(cmd, "wb");
+        }
+        CUDACHECK(cudaMemcpy2D(
+            g_rec_buf,
+            row,
+            g.pixels[buffer_index],
+            g.buf_row_pitch,
+            row,
+            g.height,
+            cudaMemcpyDeviceToHost
+        ));
+        fwrite(g_rec_buf, 1, row * g.height, g_rec);
+    }
     CUDACHECK(cudaGetLastError());
 
     cudaExternalSemaphoreSignalParams sp{};
@@ -187,35 +238,47 @@ int32_t cuda_engine_render_frame(
 #pragma warning(pop)
 
 __host__ void launchFill(
-    const View tick_output,
+    const GUISettings settings,
+    const View tick_data,
     uint8_t* buf_base,
     const size_t buf_row_pitch,
-    const size_t rect_w,
-    const size_t rect_h,
+    const uint32_t rect_w,
+    const uint32_t rect_h,
     const cudaStream_t stream
 )
 {
     dim3 block(32, 16);
-    dim3 grid((kDispWidth + block.x - 1) / block.x, (kDispHeight + block.y - 1) / block.y);
-    backgroundKernel<<<grid, block, 0, stream>>>(buf_base, buf_row_pitch, rect_w, rect_h);
-
-    block = dim3(256);
-    grid  = dim3(kSceneDimX, kSceneDimY);
-    drawKernel<<<grid, block, 0, stream>>>(
-        tick_output.pos,
-        tick_output.vel,
-        tick_output.num_atoms,
+    const int32_t x_axis_warps = (rect_w + block.x - 1) / block.x;
+    const int32_t y_axis_warps = (rect_h + block.y - 1) / block.y;
+    dim3 grid(x_axis_warps, y_axis_warps);
+    backgroundKernel<<<grid, block, 0, stream>>>(
         buf_base,
         buf_row_pitch,
         rect_w,
-        rect_h
+        rect_h,
+        tick_data.chunk_dim,
+        settings.render_scale
+    );
+
+    block = dim3(256);
+    grid  = dim3(tick_data.x_chunks, tick_data.y_chunks);
+    drawKernel<<<grid, block, 0, stream>>>(
+        buf_base,
+        tick_data,
+        buf_row_pitch,
+        rect_w,
+        rect_h,
+        settings.render_scale,
+        settings.mode
     );
 }
 __global__ void backgroundKernel(
     uint8_t* buf_base,
     const size_t buf_row_pitch,
-    const size_t rect_w,
-    const size_t rect_h
+    const uint32_t rect_w,
+    const uint32_t rect_h,
+    const float chunk_dim,
+    const float render_scale
 )
 {
     auto pixel = [&](int32_t X, int32_t Y)
@@ -224,10 +287,9 @@ __global__ void backgroundKernel(
     const int32_t rect_x = blockIdx.x * blockDim.x + threadIdx.x;
     const int32_t rect_y = blockIdx.y * blockDim.y + threadIdx.y;
     if ((size_t)rect_x >= rect_w || (size_t)rect_y >= rect_h) { return; }
-    constexpr float inv_scale = 1 / kSimScale;
-    const bool chunk_bound_x  = (rect_x % (int32_t)(kChunkDim * kSimScale)) == 0;
-    const bool chunk_bound_y  = (rect_y % (int32_t)(kChunkDim * kSimScale)) == 0;
-    if (chunk_bound_x || chunk_bound_y) {
+    const bool chunk_x_boundary = (rect_x % (int32_t)floorf(chunk_dim * render_scale)) == 0;
+    const bool chunk_y_boundary = (rect_y % (int32_t)floorf(chunk_dim * render_scale)) == 0;
+    if (chunk_x_boundary || chunk_y_boundary) {
         uchar4* pxl = pixel(rect_x, rect_y);
         pxl->x      = 0;
         pxl->y      = 0;
@@ -241,6 +303,66 @@ __global__ void backgroundKernel(
         pxl->w      = 255;
     }
 }
+__global__ void drawKernel(
+    uint8_t* buf_base,
+    const View tick_data,
+    const size_t buf_row_pitch,
+    const uint32_t rect_w,
+    const uint32_t rect_h,
+    const float render_scale,
+    const RenderMode mode
+)
+{
+    auto pixel = [&](int32_t X, int32_t Y)
+    { return reinterpret_cast<uchar4*>(buf_base + (size_t)Y * buf_row_pitch) + X; };
+
+    constexpr int32_t BLOCKSIZE = 256;
+    const int32_t chunk_cap     = tick_data.chunk_cap;
+    const int32_t x_chunks      = tick_data.x_chunks;
+    const int32_t ppt           = (chunk_cap + BLOCKSIZE - 1) / BLOCKSIZE; // Particless per thread
+
+    const int2 chunk        = {(int32_t)blockIdx.x, (int32_t)blockIdx.y};
+    const int32_t chunk_num = chunk.x + chunk.y * x_chunks;
+    const int32_t n         = min(tick_data.chunk_pop[chunk_num], (int32_t)chunk_cap);
+
+    for (int32_t p = 0; p < ppt; ++p) {
+        const int32_t atom = threadIdx.x + p * BLOCKSIZE;
+        if (atom >= n) { break; }
+        const float2 p_pos   = tick_data.pos[chunk_num * chunk_cap + atom];
+        const int32_t rect_x = (int32_t)(p_pos.x * render_scale);
+        const int32_t rect_y = (int32_t)(p_pos.y * render_scale);
+        if ((size_t)rect_x >= rect_w || (size_t)rect_y >= rect_h) { continue; }
+
+        uint8_t R = 140u;
+        uint8_t G = 210u;
+        uint8_t B = 255u;
+        uint8_t A = 255;
+
+        if (mode == RenderMode::VEL_COLOURS) {
+            const float2 p_vel    = tick_data.vel[chunk_num * chunk_cap + atom];
+            const uint8_t min_RGB = 150u;
+            const float mult      = 25.f;
+            R = min_RGB + (uint8_t)fminf(mult * abs(p_vel.x) * 255.f, 255.f - (float)min_RGB);
+            G = 0u;
+            B = min_RGB + (uint8_t)fminf(mult * abs(p_vel.y) * 255.f, 255.f - (float)min_RGB);
+        }
+
+        uchar4 new_pxl = {R, G, B, A};
+
+        constexpr int32_t lo = -2;
+        constexpr int32_t hi = 2;
+        for (int32_t i = lo; i <= hi; ++i) {
+            if (rect_y + i >= rect_h || rect_y + i < 0) { continue; }
+            for (int32_t j = lo; j <= hi; ++j) {
+                if (rect_x + j >= rect_w || rect_x + j < 0) { continue; }
+                if (abs(i) == hi && abs(j) == hi) { continue; }
+                uchar4* pxl = pixel(rect_x + j, rect_y + i);
+                *pxl        = alpha(new_pxl, *pxl);
+            }
+        }
+    }
+}
+
 __device__ __forceinline__ uchar4 alpha(
     uchar4 over_layer,
     uchar4 under_layer
@@ -255,56 +377,4 @@ __device__ __forceinline__ uchar4 alpha(
     const uint8_t B = (uint8_t)((float)over_layer.z * a + (float)under_layer.z * ia + 0.5f);
 
     return {R, G, B, 255u};
-}
-__global__ void drawKernel(
-    const float2* pos,
-    const float2* vel,
-    const int32_t* num_atoms,
-    uint8_t* buf_base,
-    const size_t buf_row_pitch,
-    const size_t rect_w,
-    const size_t rect_h
-)
-{
-    auto pixel = [&](int32_t X, int32_t Y)
-    { return reinterpret_cast<uchar4*>(buf_base + (size_t)Y * buf_row_pitch) + X; };
-
-    constexpr int32_t BLOCKSIZE        = 256;
-    constexpr int32_t ATOMS_PER_THREAD = (kMaxAtoms + BLOCKSIZE - 1) / BLOCKSIZE;
-
-    const int32_t chunk_x = blockIdx.x;
-    const int32_t chunk_y = blockIdx.y;
-    const int32_t chunk   = chunk_x + chunk_y * kSceneDimX;
-    const int32_t n       = min(num_atoms[chunk], kMaxAtoms);
-
-    for (int32_t i = 0; i < ATOMS_PER_THREAD; ++i) {
-        const int32_t atom = threadIdx.x + i * BLOCKSIZE;
-        if (atom >= n) { break; }
-        const float2 p       = pos[chunk * kMaxAtoms + atom];
-        const int32_t rect_x = (int32_t)(p.x * kSimScale);
-        const int32_t rect_y = (int32_t)(p.y * kSimScale);
-        if ((size_t)rect_x >= rect_w || (size_t)rect_y >= rect_h) { continue; }
-        const float2 v = vel[chunk * kMaxAtoms + atom];
-
-        const uint8_t min_RGB = 150u;
-        const float mult      = 25.f;
-
-        const uint8_t R = 140u; // 0u;
-        const uint8_t G = 210u; // min_RGB + (uint8_t)fminf(mult * abs(v.x) * 255.f, 255.f - (float)min_RGB);
-        const uint8_t B = 255u; // min_RGB + (uint8_t)fminf(mult * abs(v.y) * 255.f, 255.f - (float)min_RGB);
-        const uint8_t A = 100;
-        uchar4 new_pxl  = {R, G, B, A};
-
-        constexpr int32_t lo = -2;
-        constexpr int32_t hi = 2;
-        for (int32_t i = lo; i <= hi; ++i) {
-            if (rect_y + i >= rect_h || rect_y + i < 0) { continue; }
-            for (int32_t j = lo; j <= hi; ++j) {
-                if (rect_x + j >= rect_w || rect_x + j < 0) { continue; }
-                if (abs(i) == hi && abs(j) == hi) { continue; }
-                uchar4* pxl = pixel(rect_x + j, rect_y + i);
-                *pxl        = alpha(new_pxl, *pxl);
-            }
-        }
-    }
 }

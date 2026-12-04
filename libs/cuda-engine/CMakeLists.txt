@@ -1,7 +1,9 @@
 add_library(cuda-engine STATIC
+    source/impMPM/impMPM.cu
     source/MPM.cu
     source/PBF.cu
-    source/cuda-engine.cpp)
+    source/cuda-engine.cpp
+    source/diagnostics.cpp)
 
 target_sources(cuda-engine PUBLIC
     FILE_SET HEADERS
@@ -10,7 +12,8 @@ target_sources(cuda-engine PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include/cuda-engine/cuda-engine.h
         ${CMAKE_CURRENT_SOURCE_DIR}/include/cuda-engine/cuda-internal.cuh
         ${CMAKE_CURRENT_SOURCE_DIR}/include/cuda-engine/PBF-internal.cuh
-        ${CMAKE_CURRENT_SOURCE_DIR}/include/cuda-engine/MPM-internal.cuh)
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/cuda-engine/MPM-internal.cuh
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/cuda-engine/impMPM-internal.cuh)
 
 target_include_directories(cuda-engine PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)

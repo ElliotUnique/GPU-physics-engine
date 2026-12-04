@@ -1,4 +1,3 @@
-
 #ifndef ENGINE_D3D_DEBUG
 #define ENGINE_D3D_DEBUG 0
 #endif
@@ -9,6 +8,8 @@
 #include "common/umbrella.h"
 #include "cuda-engine/cuda-engine.h"
 #include "render/renderer.h"
+
+using namespace eng;
 
 [[noreturn]] static void throwCudaFailure(
     const char* what,
@@ -29,16 +30,14 @@ namespace rend
 {
 // ===== Method Definitions ================================
 Renderer::Renderer(
-    HWND hWnd_,
-    size_t rect_w,
-    size_t rect_h
+    HWND hWnd,
+    GUISettings settings,
+    CudaStreamPriority& priority
 )
-{
-    rect_width  = rect_w;
-    rect_height = rect_h;
-    hWnd        = hWnd_;
-    createDeviceResources();
-}
+    : settings(settings),
+      hWnd(hWnd),
+      stream_priority(priority)
+{ createDeviceResources(); }
 
 Renderer::~Renderer()
 {
@@ -126,8 +125,8 @@ void Renderer::createDeviceResources()
 
     // Swap-chain init
     DXGI_SWAP_CHAIN_DESC1 swapchain_desc{};
-    swapchain_desc.Width       = (uint32_t)rect_width;
-    swapchain_desc.Height      = (uint32_t)rect_height;
+    swapchain_desc.Width       = (uint32_t)settings.rect_width;
+    swapchain_desc.Height      = (uint32_t)settings.rect_height;
     swapchain_desc.Format      = DXGI_FORMAT_R8G8B8A8_UNORM;
     swapchain_desc.Stereo      = FALSE;
     swapchain_desc.SampleDesc  = {1, 0};
@@ -196,7 +195,7 @@ void Renderer::createDeviceResources()
     dd.d3d_fence_handle  = hD3dFence;
     memcpy(dd.adapter_luid, &adapterLuid, 8);
 
-    const int rc = cuda_engine_init(&dd);
+    const int rc = cuda_engine_init(stream_priority, &dd);
     CloseHandle(hCudaFence);
     CloseHandle(hD3dFence);
     if (rc != 0) { throwCudaFailure("cuda_engine_init", rc); }
@@ -220,8 +219,8 @@ void Renderer::createSizeResources()
     D3D12_RESOURCE_DESC texDesc{};
     texDesc.Dimension        = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     texDesc.Alignment        = 0;
-    texDesc.Width            = (uint32_t)rect_width;
-    texDesc.Height           = (uint32_t)rect_height;
+    texDesc.Width            = (uint32_t)settings.rect_width;
+    texDesc.Height           = (uint32_t)settings.rect_height;
     texDesc.DepthOrArraySize = 1;
     texDesc.MipLevels        = 1;
     texDesc.Format           = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -235,7 +234,7 @@ void Renderer::createSizeResources()
 
     device->GetCopyableFootprints(&texDesc, 0, 1, 0, &footprint, &numRows, &rowSizeBytes, &totalBytes);
     buf_row_pitch = footprint.Footprint.RowPitch;
-    buf_bytes     = static_cast<UINT64>(buf_row_pitch) * rect_height;
+    buf_bytes     = static_cast<UINT64>(buf_row_pitch) * settings.rect_height;
 
     // Shared buffers
     D3D12_HEAP_PROPERTIES defaultHeap{};
@@ -279,8 +278,8 @@ void Renderer::createSizeResources()
     bufd.allocation_bytes = ai.SizeInBytes;
     bufd.buf_bytes        = buf_bytes;
     bufd.buf_row_pitch    = buf_row_pitch;
-    bufd.width            = (uint32_t)rect_width;
-    bufd.height           = (uint32_t)rect_height;
+    bufd.width            = (uint32_t)settings.rect_width;
+    bufd.height           = (uint32_t)settings.rect_height;
 
     const int rc = cuda_engine_bind_buffers(&bufd);
     for (UINT i = 0; i < kFrameCount; ++i) { CloseHandle(hShared[i]); }
@@ -308,7 +307,7 @@ void Renderer::resize(
 
     throw std::logic_error("Renderer::resize not implemented");
 
-    // The sequence, when you come back to this:
+    // Window resize sequence:
     //   if (w == 0 || h == 0) return;              // minimised
     //   flush();                                    // GPU must be idle
     //   destroySizeResources();
@@ -326,15 +325,15 @@ void Renderer::renderFrame(OutputBuffer& buff)
         ThrowIfFailed(d3dFence->SetEventOnCompletion(fenceValues[frameIndex], hFenceEvent));
         WaitForSingleObject(hFenceEvent, INFINITE);
     }
-
     ThrowIfFailed(allocators[frameIndex]->Reset());
     ThrowIfFailed(cmdList->Reset(allocators[frameIndex].Get(), nullptr));
 
     const uint32_t bufIndex  = static_cast<uint32_t>(frameCounter & 1);
     const uint64_t waitValue = (frameCounter >= 2) ? (frameCounter - 1) : 0;
 
-    const View tick_output = buff.readTarget();
-    const int rc = cuda_engine_render_frame(tick_output, waitValue, frameCounter + 1, frameCounter, bufIndex);
+    const View tick_data = buff.readTarget();
+    const int rc =
+        cuda_engine_render_frame(settings, tick_data, waitValue, frameCounter + 1, frameCounter, bufIndex);
 
     if (rc != 0) { throwCudaFailure("cuda_engine_render_frame", rc); }
 

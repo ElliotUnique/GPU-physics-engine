@@ -2,10 +2,11 @@
 // Standard libs
 #include <cstdint>
 // CUDA libs
-#include <device_launch_parameters.h>
-#include <vector_types.h>
+#include <device_launch_parameters.H>
+#include <vector_types.H>
 // My libs
-#include "common/umbrella.h"
+#include "common/umbrella.H"
+#include "cuda-engine.H"
 
 #if defined(__CUDA_ARCH__)
 #define DEVICE_UNROLL _Pragma("unroll")
@@ -13,6 +14,29 @@
 #define DEVICE_UNROLL
 #endif
 
+namespace eng
+{
+// ===== Constants =============================================================
+// PhysicaL
+constexpr float ATOM_WIDTH  = 1.f;
+constexpr float H           = 2.f;
+constexpr float RHO_0       = 1.015f;
+constexpr float INV_RHO_0   = 1.f / RHO_0;
+constexpr float P6_COEFF    = 1.f / (64.f * PI);
+constexpr float SPIKY_COEFF = 30.f / (32.f * PI);
+constexpr float DQ          = 0.2f * H;
+constexpr float INV_P6_DQ   = 1.f / (P6_COEFF * (H * H - DQ * DQ) * (H * H - DQ * DQ) * (H * H - DQ * DQ));
+// Dials
+constexpr float EPSILON   = 0.001f;
+constexpr float S_CORR    = 0.005f; // Scale for artificial pressure term
+constexpr float C         = 0.035f;
+constexpr float DT        = TICK_DT / (float)PBF_SUBSTEPS;
+constexpr float GRAVITY   = 1000.f;
+constexpr float GRAV_STEP = GRAVITY * DT * DT;
+constexpr float OMEGA     = 1.f; // Jacobi over-relaxation, [1, 2)
+constexpr float MIN_C     = -0.002f;
+constexpr float MIN_SPEED = 0.00005f; // Lowest speed before clamping to 0
+constexpr float MAX_SPEED = 1.f;
 // ===== PBF Kernels ===========================================================
 
 // Substep start
@@ -45,8 +69,8 @@ __global__ void lambdaKernel(
 // Adjusts the predicted position of each atom using the lambdas computed earlier in the iteration.
 // The adjustment is accumulated across the atom's neighbourhood, where the spiky gradient for each
 // self/neighbour pair is multiplied by the sum of the two atoms' lambdas (weighted by mass) minus an
-// artificial pressure term. The final accumulated value is scaled by Jacobi over-relaxation (kOmega), inverse
-// rest density (kInvRho0) and the atom's inverse mass (kInvMass). The corrected predicted positions of
+// artificial pressure term. The final accumulated value is scaled by Jacobi over-relaxation (OMEGA), inverse
+// rest density (INV_RHO_0) and the atom's inverse mass (kInvMass). The corrected predicted positions of
 // boundary atoms are then broadcast to the halo data of neighbouring chunks.
 __global__ void posCorrectionKernel(
     const uint32_t* offsets,
@@ -138,7 +162,7 @@ __device__ __forceinline__ SmemLoad<T> smemLoad(
     const T* src
 )
 { return {dst, src}; }
-// Main pool: s_x[atom] = x[chunk*kMaxAtoms + atom], atom in [0, n).
+// Main pool: s_x[atom] = x[chunk*PBF_CHUNK_CAP + atom], atom in [0, n).
 template <
     int32_t BLOCKSIZE,
     typename... Ts>
@@ -148,17 +172,17 @@ __device__ __forceinline__ void loadPool(
     SmemLoad<Ts>... loads
 )
 {
-    constexpr int32_t ATOMS_PER_THREAD = (kMaxAtoms + BLOCKSIZE - 1) / BLOCKSIZE;
+    constexpr int32_t ATOMS_PER_THREAD = (PBF_CHUNK_CAP + BLOCKSIZE - 1) / BLOCKSIZE;
 
     const int32_t tid = threadIdx.x;
     DEVICE_UNROLL
     for (int32_t i = 0; i < ATOMS_PER_THREAD; ++i) {
         const int32_t atom = i * BLOCKSIZE + tid;
         if (atom >= n) { break; }
-        ((loads.dst[atom] = loads.src[chunk * kMaxAtoms + atom]), ...);
+        ((loads.dst[atom] = loads.src[chunk * PBF_CHUNK_CAP + atom]), ...);
     }
 }
-// Halo: s_x[kMaxAtoms + h] = halo_x[chunk*kHaloAtoms + h], h in [0, kHaloAtoms).
+// Halo: s_x[PBF_CHUNK_CAP + H] = halo_x[chunk*PBF_HALO_ATOMS + H], H in [0, PBF_HALO_ATOMS).
 template <
     int32_t BLOCKSIZE,
     typename... Ts>
@@ -167,16 +191,18 @@ __device__ __forceinline__ void loadHalo(
     SmemLoad<Ts>... loads
 )
 {
-    constexpr int32_t ITERS = (kHaloAtoms + BLOCKSIZE - 1) / BLOCKSIZE; // collapses to 1 at 1024
+    constexpr int32_t ITERS = (PBF_HALO_ATOMS + BLOCKSIZE - 1) / BLOCKSIZE; // collapses to 1 at 1024
     const int32_t tid       = threadIdx.x;
     DEVICE_UNROLL
     for (int32_t i = 0; i < ITERS; ++i) {
-        const int32_t h = i * BLOCKSIZE + tid;
-        if (h < kHaloAtoms) { ((loads.dst[kMaxAtoms + h] = loads.src[chunk * kHaloAtoms + h]), ...); }
+        const int32_t H = i * BLOCKSIZE + tid;
+        if (H < PBF_HALO_ATOMS) {
+            ((loads.dst[PBF_CHUNK_CAP + H] = loads.src[chunk * PBF_HALO_ATOMS + H]), ...);
+        }
     }
 }
-// Offsets: interior 16x16 scattered into the (kGridDim+2)^2 extended grid at (1,1),
-// plus 64 side + 4 corner halo cells. One pass; needs blockDim.x >= kCellsPerChunk + kHaloCells.
+// Offsets: interior 16x16 scattered into the (PBF_GRID_DIM+2)^2 extended grid at (1,1),
+// plus 64 side + 4 corner halo cells. One pass; needs blockDim.x >= PBF_GRID_SIZE + PBF_HALO_CELLS.
 template <int32_t BLOCKSIZE>
 __device__ __forceinline__ void loadOffsets(
     int32_t chunk,
@@ -185,29 +211,30 @@ __device__ __forceinline__ void loadOffsets(
     uint32_t* s_offsets
 )
 {
-    static_assert(kGridDim == 16, "hardcoded 18 / >>4 / &15 assume kGridDim == 16");
+    static_assert(PBF_GRID_DIM == 16, "hardcoded 18 / >>4 / &15 assume PBF_GRID_DIM == 16");
     static_assert(
-        BLOCKSIZE >= kCellsPerChunk + kHaloCells,
+        BLOCKSIZE >= PBF_GRID_SIZE + PBF_HALO_CELLS,
         "block too small to stage the extended offsets grid in one pass"
     );
     const int32_t tid = threadIdx.x;
-    if (tid < kCellsPerChunk) {
-        s_offsets[(tid >> 4) * 18 + 18 + (tid & 15) + 1] = offsets[chunk * kCellsPerChunk + tid];
-    } else if (tid < kCellsPerChunk + kHaloCells) {
-        const int32_t h = tid - kCellsPerChunk;
+    if (tid < PBF_GRID_SIZE) {
+        s_offsets[(tid >> 4) * 18 + 18 + (tid & 15) + 1] = offsets[chunk * PBF_GRID_SIZE + tid];
+    } else if (tid < PBF_GRID_SIZE + PBF_HALO_CELLS) {
+        const int32_t H = tid - PBF_GRID_SIZE;
         int32_t dst_idx;
-        if (h < 64) {
-            const int32_t region     = h >> 4;
-            const int32_t cell_shift = h & 15;
+        if (H < 64) {
+            const int32_t region     = H >> 4;
+            const int32_t cell_shift = H & 15;
             const int32_t axis       = region >> 1;
             const int32_t far        = region & 1;
-            dst_idx                  = axis ? (far * (kGridDim + 1) + (cell_shift + 1) * (kGridDim + 2)) :
-                                              (far * (kGridDim + 1) * (kGridDim + 2) + cell_shift + 1);
+            dst_idx = axis ? (far * (PBF_GRID_DIM + 1) + (cell_shift + 1) * (PBF_GRID_DIM + 2)) :
+                             (far * (PBF_GRID_DIM + 1) * (PBF_GRID_DIM + 2) + cell_shift + 1);
         } else {
-            const int32_t ord = h - 64;
-            dst_idx = ((ord & 2) ? (kGridDim + 1) * (kGridDim + 2) : 0) + ((ord & 1) ? (kGridDim + 1) : 0);
+            const int32_t ord = H - 64;
+            dst_idx           = ((ord & 2) ? (PBF_GRID_DIM + 1) * (PBF_GRID_DIM + 2) : 0) +
+                                ((ord & 1) ? (PBF_GRID_DIM + 1) : 0);
         }
-        s_offsets[dst_idx] = halo_offsets[chunk * kHaloCells + h];
+        s_offsets[dst_idx] = halo_offsets[chunk * PBF_HALO_CELLS + H];
     }
 }
 
@@ -230,7 +257,7 @@ __inline__ __device__ float2 ordinalShift(
 struct HaloThread
 {
     int32_t region; // N=0, S=1, W=2, E=3
-    int32_t cell;   // cell along the region's edge, [0, kGridDim)
+    int32_t cell;   // cell along the region's edge, [0, PBF_GRID_DIM)
     int32_t slot;   // atom within the cell,        [0, kCellSlots)
 };
 
@@ -243,8 +270,8 @@ __device__ __forceinline__ int32_t haloSrcCell(
     const int32_t cell
 );
 
-// Remap a linear kGridDim x kGridDim cell index into the padded (kGridDim+2)^2 shared offsets grid (interior
-// inset by one cell on every side).
+// Remap a linear PBF_GRID_DIM x PBF_GRID_DIM cell index into the padded (PBF_GRID_DIM+2)^2 shared offsets
+// grid (interior inset by one cell on every side).
 __device__ __forceinline__ int32_t paddedCellIdx(const int32_t src_cell);
 
 // Clamp (start + slot) to the valid inner-pool range.
@@ -304,48 +331,9 @@ __inline__ __device__ void handleOOB(
 __device__ void velocityClamp(float2& v);
 // clang-format off
 
-// Translates toroidal --> Euclidean coords
-__device__ __forceinline__ int32_t wrapX(const int32_t coord, const int2 seam)
-{
-    const int32_t r = coord - seam.x;
-    return (r < 0) ? r + kSceneDimX : r;
-}
-__device__ __forceinline__ int32_t wrapY(const int32_t coord, const int2 seam)
-{
-    const int32_t r = coord - seam.y;
-    return (r < 0) ? r + kSceneDimY : r;
-}
 
-// Translates Euclidean --> toroidal coords
-__device__ __forceinline__ int32_t unwrapX(const int32_t coord, const int2 seam)
-{
-    const int32_t r = coord + seam.x;
-    return (r >= kSceneDimX) ? r - kSceneDimX : r;
-}
-__device__ __forceinline__ int32_t unwrapY(const int32_t coord, const int2 seam)
-{
-    const int32_t r = coord + seam.y;
-    return (r >= kSceneDimY) ? r - kSceneDimY : r;
-}
-
-// toroidal increment: wraps around if OOB in literal index space
-__device__ __forceinline__ int32_t stepX(const int32_t x, const int32_t dx)
-{
-    const int32_t r = x + dx;
-    return (r < 0) ? r + kSceneDimX : (r >= kSceneDimX) ? r - kSceneDimX : r;
-}
-__device__ __forceinline__ int32_t stepY(const int32_t y, const int32_t dy)
-{ const int32_t r = y + dy; return (r < 0) ? r + kSceneDimY : (r >= kSceneDimY) ? r - kSceneDimY : r;}
-
-// check Euclidean boundary on an axis from toroidal coord system
-__device__ __forceinline__ bool crossesSeam(
-    const int32_t src,
-    const int32_t dst,
-    const int32_t delta,
-    const int32_t seam
-)
-{ return (delta != 0) && (((delta > 0) ? dst : src) == seam); }
 // clang-format on
 
 // A parallel prefix sum across exactly 256 elements
 __inline__ __device__ void incPrefSum256(uint32_t* s_grid);
+} // namespace eng

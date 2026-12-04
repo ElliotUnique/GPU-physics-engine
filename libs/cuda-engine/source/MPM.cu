@@ -6,6 +6,8 @@
 #include "cuda-engine/cuda-engine.h"
 #include "cuda-engine/cuda-internal.cuh"
 
+namespace eng
+{
 // ===== Device global variables ===========================================
 
 // Location of the tick output targets, modified by the host each tick to point to the next output
@@ -47,7 +49,7 @@ __global__ void resetGridKernel(float4* grid)
 {
     int32_t tid          = blockIdx.x * blockDim.x + threadIdx.x;
     const int32_t stride = blockDim.x * gridDim.x;
-    for (int32_t i = tid; i < kGridDimX * kGridDimY; i += stride) { grid[i] = {0.f, 0.f, 0.f, 0.f}; }
+    for (int32_t i = tid; i < MPM_GRID_X * MPM_GRID_Y; i += stride) { grid[i] = {0.f, 0.f, 0.f, 0.f}; }
 }
 
 __global__ void P2GKernel(
@@ -65,23 +67,28 @@ __global__ void P2GKernel(
         const float4 C_p = C[i];
         const float J_p  = J[i];
 
-        const float p_hat    = kStiffness * (powf(1.f / J_p, kGamma) - 1.f);
-        const float pressure = fminf(fmaxf(p_hat, kMinPress), kMaxPress);
-
-        const float4 sigma = {-pressure, 0.f, 0.f, -pressure};
-
-        const float V_p   = kRestVol * J_p;
-        const float coeff = -dt * V_p * 4 * inv_dx * inv_dx;
+        const float p_hat    = STIFFNESS * (powf(1.f / J_p, GAMMA) - 1.f);
+        const float pressure = fminf(fmaxf(p_hat, MIN_PRESS), MAX_PRESS);
+        const float trace    = C_p.x + C_p.w; // divergence
+        const float shear    = SHEAR_VISC * (C_p.y + C_p.z);
+        const float4 sigma   = {
+            -pressure + 2.f * SHEAR_VISC * C_p.x + BULK_VISC * trace,
+            shear,
+            shear,
+            -pressure + 2.f * SHEAR_VISC * C_p.w + BULK_VISC * trace
+        };
+        const float V_p   = REST_VOL * J_p;
+        const float coeff = -DT * V_p * 4 * INV_DX * INV_DX;
         const float4 Q    = {
-            kMass * C_p.x + coeff * sigma.x,
-            kMass * C_p.y + coeff * sigma.y,
-            kMass * C_p.z + coeff * sigma.z,
-            kMass * C_p.w + coeff * sigma.w
+            MASS * C_p.x + coeff * sigma.x,
+            MASS * C_p.y + coeff * sigma.y,
+            MASS * C_p.z + coeff * sigma.z,
+            MASS * C_p.w + coeff * sigma.w
         };
         particleToGrid(pos[i], vel[i], Q, grid);
     }
 }
-__device__ inline float gridCoord(float x) { return x * inv_dx + (float)kGridHalo; }
+__device__ inline float gridCoord(float x) { return x * INV_DX + (float)MPM_HALO; }
 __device__ void particleToGrid(
     const float2 pos,
     const float2 vel,
@@ -115,20 +122,20 @@ __device__ void particleToGrid(
         for (int j = 0; j < 3; ++j) {
             const float w     = wx[i] * wy[j];
             const float2 dpos = {
-                ((float)i - fx) * kDx,
-                ((float)j - fy) * kDx
-            }; // kDx covers both x and y dims as grid is composed of uniform squares
+                ((float)i - fx) * DX,
+                ((float)j - fy) * DX
+            }; // DX covers both x and y dims as grid is composed of uniform squares
             const float2 affine = {(dpos.x * Q.x + dpos.y * Q.y), (dpos.x * Q.z + dpos.y * Q.w)};
-            const uint32_t node = (by + j) * (uint32_t)kGridDimX + (bx + i);
+            const uint32_t node = (by + j) * (uint32_t)MPM_GRID_X + (bx + i);
 
-            atomicAdd(&grid[node].x, w * (vel.x * kMass + affine.x));
-            atomicAdd(&grid[node].y, w * (vel.y * kMass + affine.y));
-            atomicAdd(&grid[node].z, w * kMass);
+            atomicAdd(&grid[node].x, w * (vel.x * MASS + affine.x));
+            atomicAdd(&grid[node].y, w * (vel.y * MASS + affine.y));
+            atomicAdd(&grid[node].z, w * MASS);
         }
     }
 }
 
-constexpr int32_t n_cells = kGridDimX * kGridDimY;
+constexpr int32_t n_cells = MPM_GRID_X * MPM_GRID_Y;
 __global__ void gridKernel(float4* __restrict__ grid)
 {
     const int32_t tid    = blockIdx.x * blockDim.x + threadIdx.x;
@@ -151,19 +158,19 @@ __global__ void gridKernel(float4* __restrict__ grid)
             if (v.z > 0.f) {
                 const float inv_m  = 1.f / v.z;
                 v.x               *= inv_m;
-                v.y                = v.y * inv_m + kGravity * dt;
+                v.y                = v.y * inv_m + GRAVITY * DT;
 
-                const int32_t x = idx[j] % kGridDimX;
-                const int32_t y = idx[j] / kGridDimX;
+                const int32_t x = idx[j] % MPM_GRID_X;
+                const int32_t y = idx[j] / MPM_GRID_X;
 
-                if (x <= (int32_t)kGridHalo && v.x < 0.f) {
+                if (x <= (int32_t)MPM_HALO && v.x < 0.f) {
                     v.x = 0.f;
-                } else if (x >= (int32_t)kGridDimX - 1 - (int32_t)kGridHalo && v.x > 0.f) {
+                } else if (x >= (int32_t)MPM_GRID_X - 1 - (int32_t)MPM_HALO && v.x > 0.f) {
                     v.x = 0.f;
                 }
-                if (y <= (int32_t)kGridHalo && v.y < 0.f) {
+                if (y <= (int32_t)MPM_HALO && v.y < 0.f) {
                     v.y = 0.f;
-                } else if (y >= (int32_t)kGridDimY - 1 - (int32_t)kGridHalo && v.y > 0.f) {
+                } else if (y >= (int32_t)MPM_GRID_Y - 1 - (int32_t)MPM_HALO && v.y > 0.f) {
                     v.y = 0.f;
                 }
             } else {
@@ -232,10 +239,10 @@ __device__ void gridToParticle(
         for (int j = 0; j < 3; ++j) {
             const float w     = wx[i] * wy[j];
             const float2 dpos = {
-                ((float)i - fx) * kDx,
-                ((float)j - fy) * kDx
-            }; // kDx covers both x and y dims as grid is composed of uniform squares
-            const uint32_t node = (by + j) * (uint32_t)kGridDimX + (bx + i);
+                ((float)i - fx) * DX,
+                ((float)j - fy) * DX
+            }; // DX covers both x and y dims as grid is composed of uniform squares
+            const uint32_t node = (by + j) * (uint32_t)MPM_GRID_X + (bx + i);
             float2 v_i          = {grid[node].x, grid[node].y};
 
             vel.x += w * v_i.x;
@@ -249,17 +256,17 @@ __device__ void gridToParticle(
             B.w += wv.y * dpos.y;
         }
     }
-    const float s  = 4.f * inv_dx * inv_dx;
-    pos.x         += vel.x * dt;
-    pos.y         += vel.y * dt;
+    const float s  = 4.f * INV_DX * INV_DX;
+    pos.x         += vel.x * DT;
+    pos.y         += vel.y * DT;
     C              = {s * B.x, s * B.y, s * B.z, s * B.w};
     handleOOB(pos, vel, sim_w, sim_h);
 
     float4 A;
-    A.x  = 1 + C.x * dt;
-    A.y  = C.y * dt;
-    A.z  = C.z * dt;
-    A.w  = 1 + C.w * dt;
+    A.x  = 1 + C.x * DT;
+    A.y  = C.y * DT;
+    A.z  = C.z * DT;
+    A.w  = 1 + C.w * DT;
     F    = matMul2D(A, F);
     J   *= det2D(A);
     J    = fminf(fmaxf(J, 0.1f), 10.f);
@@ -309,67 +316,164 @@ __global__ void MPMOutputKernel(
 
     const int32_t tid = threadIdx.x + blockDim.x * blockIdx.x;
     for (int32_t i = tid; i < n; i += blockDim.x * gridDim.x) {
-        const int32_t chunk = i / kMaxAtoms;
+        const int32_t chunk = i / MPM_CHUNK_CAP;
         c_output.pos[i]     = pos[i];
         c_output.vel[i]     = vel[i];
-        if (i + 1 == n) {
-            c_output.num_atoms[chunk] = (i % kMaxAtoms) + 1;
+        if (i == n - 1) {
+            c_output.chunk_pop[chunk] = (i % MPM_CHUNK_CAP) + 1;
             num_points[1]             = n; // Updating slot 1 in case emitter kernel added anything to slot 0
-        } else if ((i % kMaxAtoms) + 1 == kMaxAtoms) {
-            c_output.num_atoms[chunk] = kMaxAtoms;
+        } else if ((i % MPM_CHUNK_CAP) == MPM_CHUNK_CAP - 1) {
+            c_output.chunk_pop[chunk] = MPM_CHUNK_CAP;
         }
+    }
+}
+
+// ===== Diagnostics ================================================
+
+// Samples each MP's density two ways and accumulates the deviations from the reference density into stats:
+// - Measured: the node masses in the MP's 3x3 stencil, interpolated with the same quadratic B-spline weights
+//   as the transfers and divided by the cell area. Must run after gridKernel and before the grid is reset:
+//   gridKernel normalises the momentum channels (x, y) into velocities but leaves the mass channel (z)
+//   intact.
+// - J-implied: the density the deformation history says the MP should have, 1/J relative to the reference.
+// Each thread accumulates over a grid-stride loop, then reduces across its warp; lane 0 issues one set of
+// double atomics per warp (native on sm_60+). stats must be zeroed beforehand (memset node in the graph).
+__global__ void densitySampleKernel(
+    const float4* __restrict__ grid,
+    const float2* __restrict__ pos,
+    const float* __restrict__ J,
+    const int32_t* __restrict__ num_points,
+    const float ref_density,
+    MPMStats* __restrict__ stats
+)
+{
+    const int32_t tid    = blockIdx.x * blockDim.x + threadIdx.x;
+    const int32_t stride = blockDim.x * gridDim.x;
+    const int32_t n      = num_points[0];
+
+    constexpr float inv_cell_area = INV_DX * INV_DX;
+    const float inv_ref           = 1.f / ref_density;
+
+    double x = 0., x2 = 0., xj = 0., xj2 = 0., cnt = 0.;
+    for (int32_t i = tid; i < n; i += stride) {
+        const float2 p = pos[i];
+
+        const float gx   = gridCoord(p.x);
+        const int32_t bx = (int32_t)floorf(gx - 0.5f);
+        const float fx   = gx - (float)bx;
+        const float gy   = gridCoord(p.y);
+        const int32_t by = (int32_t)floorf(gy - 0.5f);
+        const float fy   = gy - (float)by;
+
+        const float wx[3] = {
+            0.5f * (1.5f - fx) * (1.5f - fx),
+            0.75f - (fx - 1.f) * (fx - 1.f),
+            0.5f * (fx - 0.5f) * (fx - 0.5f)
+        };
+        const float wy[3] = {
+            0.5f * (1.5f - fy) * (1.5f - fy),
+            0.75f - (fy - 1.f) * (fy - 1.f),
+            0.5f * (fy - 0.5f) * (fy - 0.5f)
+        };
+
+        float mass = 0.f;
+#pragma unroll
+        for (int32_t a = 0; a < 3; ++a) {
+#pragma unroll
+            for (int32_t b = 0; b < 3; ++b) {
+                const uint32_t node  = (by + b) * (uint32_t)MPM_GRID_X + (bx + a);
+                mass                += wx[a] * wy[b] * grid[node].z;
+            }
+        }
+        const double dev    = (double)(mass * inv_cell_area * inv_ref) - 1.;
+        const double dev_j  = 1. / (double)J[i] - 1.;
+        x                  += dev;
+        x2                 += dev * dev;
+        xj                 += dev_j;
+        xj2                += dev_j * dev_j;
+        cnt                += 1.;
+    }
+
+    // Warp reduction: every lane reaches this point, so the full mask is safe
+#pragma unroll
+    for (int32_t off = 16; off > 0; off >>= 1) {
+        x   += __shfl_down_sync(0xFFFFFFFF, x, off);
+        x2  += __shfl_down_sync(0xFFFFFFFF, x2, off);
+        xj  += __shfl_down_sync(0xFFFFFFFF, xj, off);
+        xj2 += __shfl_down_sync(0xFFFFFFFF, xj2, off);
+        cnt += __shfl_down_sync(0xFFFFFFFF, cnt, off);
+    }
+    if ((threadIdx.x & 31) == 0 && cnt > 0.) {
+        atomicAdd(&stats->x, x);
+        atomicAdd(&stats->x2, x2);
+        atomicAdd(&stats->xj, xj);
+        atomicAdd(&stats->xj2, xj2);
+        atomicAdd(&stats->n, cnt);
     }
 }
 
 // ===== Graph instantiation ========================================
 
-void instantiateMPMGraph(
+void eng::instantiateMPMGraph(
     GraphEnv& g,
-    MPMArena& mpm
+    MPMArena& mpm,
+    bool diagnostics,
+    float ref_density
 )
 {
-    CUDACHECK(cudaStreamCreateWithFlags(&g.stream, cudaStreamNonBlocking));
+    auto flip = [](int32_t x) { return x & 1; };
+
+    CUDACHECK(cudaStreamCreateWithPriority(&g.stream, cudaStreamNonBlocking, g.priority));
     CUDACHECK(cudaEventCreateWithFlags(&g.tick_done, cudaEventDisableTiming));
     CUDACHECK(cudaEventCreate(&g.t0));
     CUDACHECK(cudaEventCreate(&g.t1));
-
-    int32_t sim_w = kSceneDimX * (int32_t)kChunkDim;
-    int32_t sim_h = kSceneDimY * (int32_t)kChunkDim;
-    float2* pos   = mpm.pos;
-    float2* vel   = mpm.vel;
-    float4* C     = mpm.C;
-    float4* F     = mpm.F;
-    float* J      = mpm.J;
-
-    const size_t block_size = kCudaBlockX * kCudaBlockY;
-    const size_t grid_size  = kCudaGridX * kCudaGridY;
-    dim3 initBlock(block_size);
-    const dim3 initGrid((kNumAtoms + block_size - 1) / block_size);
     CUDACHECK(cudaGetLastError());
     CUDACHECK(cudaStreamSynchronize(g.stream));
 
-    // Graph instantiation
-    auto flip = [](int32_t x) { return x & 1; };
-    CUDACHECK(cudaGraphCreate(&g.graph, 0));
-    cudaGraphNode_t prev{};
-    const dim3 BD(block_size);
-    const dim3 GD(grid_size);
-    void* arg[] = {&mpm.grid[0]};
-    auto reset  = addKernelNode(g.graph, {}, (void*)resetGridKernel, BD, GD, 0, arg);
-    for (int32_t s = 0; s < kSubsteps; ++s) {
-        void* P2G_args[] = {&mpm.grid[flip(s)], &pos, &vel, &C, &J, &mpm.num_points};
-        prev = (s) ? addKernelNode(g.graph, {prev, reset}, (void*)P2GKernel, BD, GD, 0, P2G_args) :
-                     addKernelNode(g.graph, {reset}, (void*)P2GKernel, BD, GD, 0, P2G_args);
-        void* reset_args[] = {&mpm.grid[flip(s + 1)]};
-        reset              = addKernelNode(g.graph, {prev}, (void*)resetGridKernel, BD, GD, 0, reset_args);
-        void* grid_args[]  = {&mpm.grid[flip(s)]};
-        prev               = addKernelNode(g.graph, {prev}, (void*)gridKernel, BD, GD, 0, grid_args);
-        void* G2P_args[]   = {&mpm.grid[flip(s)], &pos, &vel, &C, &F, &J, &sim_w, &sim_h, &mpm.num_points};
-        prev               = addKernelNode(g.graph, {prev}, (void*)G2PKernel, BD, GD, 0, G2P_args);
-    }
-    void* output_args[] = {&pos, &vel, &mpm.num_points};
-    addKernelNode(g.graph, {prev}, (void*)MPMOutputKernel, BD, GD, 0, output_args);
+    constexpr int32_t sim_w = MPM_X_CHUNKS * (int32_t)INNER_GRID_WIDTH * IMP_CELL_DIM;
+    constexpr int32_t sim_h = MPM_Y_CHUNKS * (int32_t)INNER_GRID_WIDTH * IMP_CELL_DIM;
 
+    constexpr size_t block_size = 256;
+    constexpr size_t grid_size  = NUM_SMs * SATURATION / block_size;
+    constexpr dim3 BD(block_size);
+    constexpr dim3 GD(grid_size);
+
+    // Graph instantiation
+    CUDACHECK(cudaGraphCreate(&g.graph, 0));
+
+    // Timer start
+    cudaGraphNode_t start{};
+    CUDACHECK(cudaGraphAddEventRecordNode(&start, g.graph, nullptr, 0, g.t0));
+    cudaGraphNode_t prev = start;
+
+    // clang-format off
+    auto reset = addMemsetNode(g.graph, {}, mpm.grid[0], 4, MPM_GRID_X * MPM_GRID_Y * sizeof(float4) / 4);
+    for (int32_t s = 0; s < MPM_SUBSTEPS; ++s) {
+        prev = addKernelNode(g.graph, {prev, reset}, P2GKernel, BD, GD, 0,
+                             mpm.grid[flip(s)], mpm.pos, mpm.vel, mpm.C, mpm.J, mpm.num_points);
+
+        reset = addMemsetNode(g.graph, {prev}, mpm.grid[flip(s + 1)], 4, MPM_GRID_X * MPM_GRID_Y * sizeof(float4) / 4);
+
+        if (diagnostics) { prev = addMemsetNode(g.graph, {prev}, mpm.stats, 4, sizeof(MPMStats) / 4); }
+
+        prev = addKernelNode(g.graph, {prev}, gridKernel, BD, GD, 0, mpm.grid[flip(s)]);
+
+        // Stats sampler
+        if ((s == MPM_SUBSTEPS - 1) && diagnostics) {
+            prev = addKernelNode(g.graph, {prev}, densitySampleKernel, BD, GD, 0,
+                                 mpm.grid[flip(s)], mpm.pos, mpm.J, mpm.num_points, ref_density, mpm.stats);
+        }
+
+        prev = addKernelNode(g.graph, {prev}, G2PKernel, BD, GD, 0,
+                             mpm.grid[flip(s)], mpm.pos, mpm.vel, mpm.C, mpm.F, mpm.J, sim_w, sim_h, mpm.num_points);
+    }
+    prev = addKernelNode(g.graph, {prev}, MPMOutputKernel, BD, GD, 0, mpm.pos, mpm.vel, mpm.num_points);
+
+    // Timer end
+    cudaGraphNode_t end{};
+    CUDACHECK(cudaGraphAddEventRecordNode(&end, g.graph, &prev, 1, g.t1));
+
+    // clang-format on
     CUDACHECK(cudaGraphInstantiate(&g.exec, g.graph, nullptr, nullptr, 0));
 }
 
@@ -401,7 +505,7 @@ __global__ void MPMEmitterKernel(
     const float2 t    = {velocity.x * inv_v, velocity.y * inv_v};
     const float2 nrm  = {-t.y, t.x};
 
-    float2 v = {velocity.x / kDt, velocity.y / kDt};
+    float2 v = {velocity.x / TICK_DT, velocity.y / TICK_DT};
 
     const int32_t tid    = blockIdx.x * blockDim.x + threadIdx.x;
     const int32_t stride = blockDim.x * gridDim.x;
@@ -419,10 +523,10 @@ __global__ void MPMEmitterKernel(
             p.x             += j2.x * jitter;
             p.y             += j2.y * jitter;
         }
-        const int32_t idx         = i + num_points[1];
-        const bool contributor    = idx < kNumAtoms;
-        const uint32_t active     = __activemask();
-        const uint32_t contr_mask = __ballot_sync(active, contributor);
+        const int32_t idx        = i + num_points[1];
+        const bool contributor   = idx < MPM_SCENE_CAP;
+        const uint32_t active    = __activemask();
+        const Bitmask contr_mask = __ballot_sync(active, contributor);
         if (contributor) {
             pos[idx] = p;
             vel[idx] = v;
@@ -436,7 +540,7 @@ __global__ void MPMEmitterKernel(
         }
     }
 }
-__host__ int32_t hosePipe(
+__host__ int32_t eng::hosePipe(
     const cudaStream_t stream,
     MPMArena& mpm,
     const float2 origin,
@@ -471,3 +575,4 @@ __host__ int32_t hosePipe(
     );
     return count;
 }
+} // namespace eng

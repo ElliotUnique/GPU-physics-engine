@@ -1,9 +1,7 @@
 #pragma once
 #include <windows.h>
-#include <windowsx.h>
 
 #include <d3d12.h>
-#include <d3d12sdklayers.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
@@ -53,13 +51,13 @@ class Renderer
 
     Renderer(
         HWND hWnd,
-        size_t rect_w,
-        size_t rect_h
+        GUISettings settings,
+        CudaStreamPriority& priority
     );
     ~Renderer();
 
   private:
-    // D3D attributes
+    // DX/D3D12 attributes
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<IDXGISwapChain3> swapChain;
@@ -73,7 +71,7 @@ class Renderer
 
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
 
-    // Win 32 attributes
+    // Win32 attributes
     HWND hWnd                       = nullptr;
     HANDLE hFenceEvent              = nullptr;
     HANDLE hFrameLatency            = nullptr;
@@ -88,9 +86,9 @@ class Renderer
     BOOL vsync            = true;
     UINT swapChainFlags   = 0;
 
-    // Other attributes
-    size_t rect_width  = 0;
-    size_t rect_height = 0;
+    // My attributes
+    GUISettings settings{};
+    CudaStreamPriority stream_priority{};
     CameraSpan cam{};
 
     void createDeviceResources();
@@ -111,9 +109,10 @@ class Renderer
 
 void winEngineGUI(
     GUISettings& settings,
-    OutputBuffer& buff,
-    std::atomic<Status>& gui_status,
-    Bell& bell
+    eng::OutputBuffer& buff,
+    std::atomic<Status>& my_status,
+    Bell& bell,
+    CudaStreamPriority& priority
 );
 LRESULT CALLBACK myWindowProc(
     HWND hWnd,

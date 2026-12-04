@@ -7,6 +7,24 @@ Three fluid solvers are implemented:
 - Position-Based Fluids (PBF): A radius-based model that resists compression by iteratively solving density constraints for each particle against its neighbours within a local disc. It includes XSPH viscosity as well as artificial pressure to reduce clumping. The scene is split into fixed-capacity chunks, with the majority of work taking place in shared memory. Handles roughly 120k particles at a tick rate of ~30Hz.
 - Implicit Pressure MPM (impMPM): A version of the material point method that uses red-black Gauss-Seidel sweeps to solve pressure before subtracting the result from the velocity field to correct its divergence. This enables the solver to model incompressibility at significantly larger timesteps, allowing for up to 0.7-2 million live particles at ~30Hz (depending on substep count) with more robust fluid behaviour under stress than either preceding solver. Operates on chunked scene data in a similar fashion to PBF.
 
+## Demonstations and Comments
+The following are videos showcasing the three solvers as fluid fills the scene. All three are simulated at 31.25Hz. The background grids in the PBF and impMPM demos delineate chunk boundaries.
+
+### MPM
+A single hosepipe emitter populating the scene with ~100,000 particles. Simulated at 31.25Hz with 30 substeps per tick (~11ms against a 32ms tick budget). The back
+
+Note the incongruity between the volume of fluid emitted and the final of the resulting pool. This relaxation into over-density worsens with hydrostatic depth and is only remediated by reducing $dt$, meaning the quality of the simulation depends on a variable substep count that scales prohibitively for the purposes of real-time simulation.
+
+### PBF
+A single hosepipe emitter populating the scene with ~100,000 particles. Simulated at 31.5Hz with 20 substeps per tick and 2 density constraint iterations per substep (~24ms against a 32ms budget).
+
+While PBF shows no apparent volume loss under gravity here, it can be overwhelmed. While invisible in this demo, particles near the bottom of the hydrostatic column never settle and vibrate as the pressure of the fluid above fights against the density correction solve, eventually leading to violent thrashing under sufficient stress. This tension between solver and body forces also gives the fluid a "bouncy" character that can only be moderated by increasing the number of per-substep solver iterations, which quickly becomes expensive. These limitations, along with the comparatively high base computational cost, motivated me to reconsider discarding MPM and led me to explore implicit pressure versions.
+
+### Implicit Pressure MPM
+Two intersecting hosepipe emitter streams populating the scene with ~300,000 particles. Simulated at 31.25Hz with 14 substeps per tick and 2 pressure solver iterations per substep (~7.5ms against a 32ms budget).
+
+This video demonstrates the relative superiority of this solver over the previous two, where it suffers none of the volumetric relaxation of ordinary MPM and avoids the springiness of PBF while simulating three times the number of particles in less time per tick. The behaviour is robust, resisting any visible compression in hydrostatic columns up to ~4000 grid cells deep and maintaining physcial stability well beyond. For these reasons, I have retired the previous two solvers and shall continue development solely with this one.
+
 ## Layout
 
 ```
